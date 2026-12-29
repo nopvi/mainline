@@ -1,0 +1,145 @@
+name: Build kernel
+
+on:
+  push:
+    branches:
+      - ums9230
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - ums9230
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            cpio xz-utils zstd
+
+      - name: Configure kernel
+        run: |
+          make defconfig
+          scripts/config \
+            --enable ARCH_SPRD \
+            --enable OF \
+            --enable COMMON_CLK \
+            --enable REGULATOR \
+            --enable GPIO \
+            --enable GPIOLIB \
+            --enable PINCTRL \
+            --enable INPUT \
+            --enable DRM \
+            --enable BACKLIGHT_CLASS_DEVICE \
+            --enable DRM_SPRD \
+            --enable DRM_PANEL_NOVATEK_NT37705 \
+            --enable I2C \
+            --enable I2C_SPRD \
+            --enable PINCTRL_SPRD_UMS9230 \
+            --enable MFD_SYSCON \
+            --enable SPRD_USBPINMUX \
+            --enable USB \
+            --enable USB_GADGET \
+            --enable USB_ROLE_SWITCH \
+            --enable USB_CONN_GPIO \
+            --enable USB_MUSB_HDRC \
+            --enable USB_MUSB_DUAL_ROLE \
+            --enable USB_MUSB_SPRD \
+            --enable EXTCON \
+            --enable PHY_SPRD_USB2 \
+            --enable TOUCHSCREEN_FT3681 \
+            --enable TTY \
+            --enable SERIAL_SPRD \
+            --enable SERIAL_SPRD_CONSOLE \
+            --enable SPI \
+            --enable SPI_MASTER \
+            --enable SPI_SPRD \
+            --enable SPI_SPRD_ADI \
+            --enable HWSPINLOCK \
+            --enable HWSPINLOCK_SPRD \
+            --enable MFD_SC27XX_PMIC \
+            --enable REGULATOR_SC2730 \
+            --enable GPIO_PMIC_EIC_SPRD \
+            --enable GPIO_SPRD \
+            --enable GPIO_EIC_SPRD \
+            --enable SPMI \
+            --enable RTC_DRV_SC27XX \
+            --enable NVMEM_SC27XX_EFUSE \
+            --enable NVMEM_SPRD_EFUSE \
+            --enable SCSI_UFSHCD_PLATFORM \
+            --enable SCSI_UFS_SPRD \
+            --enable MMC \
+            --enable MMC_SDHCI \
+            --enable MMC_SDHCI_PLTFM \
+            --enable MMC_SDHCI_SPRD \
+            --enable SPRD_DMA \
+            --enable SPRD_MBOX \
+            --enable SPRD_IOMMU \
+            --enable SPRD_PM_DOMAINS \
+            --enable SPRD_WATCHDOG \
+            --enable SPRD_THERMAL \
+            --enable PWM_SPRD \
+            --enable DEBUG_INFO_NONE \
+            --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+            --disable DEBUG_INFO_REDUCED
+          make olddefconfig
+
+      - name: Build kernel and images
+        run: |
+          make -j"$(nproc)" Image.gz modules sprd/ums9230-itel-s681ln.dtb
+
+      - name: Package artifacts
+        run: |
+          KREL="$(make -s kernelrelease)"
+          MODDIR="$RUNNER_TEMP/modules"
+          mkdir -p release "$MODDIR"
+
+          cp arch/arm64/boot/Image.gz release/
+          cp arch/arm64/boot/dts/sprd/ums9230-itel-s681ln.dtb release/
+          cp System.map release/
+          cp .config "release/config-${KREL}"
+
+          make INSTALL_MOD_PATH="$MODDIR" INSTALL_MOD_STRIP=1 modules_install
+          tar -C "$MODDIR" -czf "release/modules-${KREL}.tar.gz" lib
+
+          ls -lh release
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: s681ln-linux-${{ github.sha }}
+          path: release/
+          if-no-files-found: error
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* \
+              --title "S681LN $tag" \
+              --generate-notes
+          fi
