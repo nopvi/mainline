@@ -22,6 +22,9 @@ jobs:
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 8G
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -32,13 +35,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev \
+            bc bison ccache flex libssl-dev libelf-dev \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             cpio xz-utils zstd
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Configure kernel
         run: |
-          make defconfig
+          make CC="ccache ${CROSS_COMPILE}gcc" HOSTCC="ccache gcc" defconfig
           scripts/config \
             --enable ARCH_SPRD \
             --enable OF \
@@ -101,11 +112,13 @@ jobs:
             --enable DEBUG_INFO_NONE \
             --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
             --disable DEBUG_INFO_REDUCED
-          make olddefconfig
+          make CC="ccache ${CROSS_COMPILE}gcc" HOSTCC="ccache gcc" olddefconfig
 
       - name: Build kernel and images
         run: |
-          make -j"$(nproc)" Image.gz modules sprd/ums9230-itel-s681ln.dtb
+          make -j"$(nproc)" CC="ccache ${CROSS_COMPILE}gcc" HOSTCC="ccache gcc" \
+            Image.gz modules sprd/ums9230-itel-s681ln.dtb
+          ccache -s
 
       - name: Package artifacts
         run: |
