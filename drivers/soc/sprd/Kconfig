@@ -10,4 +10,14 @@ config SPRD_AGDSP
 	  Say y here to enable support for communication with the audio
 	  DSP found in Spreadtrum/Unisoc SoCs.
 
+config SPRD_USBPINMUX
+	bool "Spreadtrum USB analog pinmux"
+	depends on ARCH_SPRD || COMPILE_TEST
+	depends on MFD_SYSCON
+	help
+	  Driver for the USB analog data line pinmux found on Spreadtrum
+	  UMS9230 SoCs. It configures the data line mux through a syscon
+	  register and enables the supply of the USB switch. The mux value
+	  can also be changed through sysfs.
+
 endmenu

@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
+#include <linux/timer.h>
 #include <video/videomode.h>
 
 #include <drm/drm_crtc.h>
@@ -65,6 +66,14 @@ struct sprd_dpu {
 	struct drm_crtc base;
 	struct drm_device *drm;
 	struct dpu_context ctx;
+	bool started;
+	bool enabled;
+	struct clk *dispc_clk;
+	struct clk *dpi_clk;
+	struct clk *dsi_iso_clk;
+	struct clk *dsi_div6_clk;
+	struct timer_list vblank_timer;
+	unsigned long vblank_jiffies;
 };
 
 static inline struct sprd_dpu *to_sprd_crtc(struct drm_crtc *crtc)

@@ -19,6 +19,8 @@
 #include "sprd_dpu.h"
 #include "sprd_dsi.h"
 
+static int dsi_dumped;
+
 #define SOFT_RESET 0x04
 #define MASK_PROTOCOL_INT 0x0C
 #define MASK_INTERNAL_INT 0x14
@@ -239,7 +241,7 @@ static int dsi_wait_tx_payload_fifo_empty(struct dsi_context *ctx)
 {
 	int i;
 
-	for (i = 0; i < 5000; i++) {
+	for (i = 0; i < 200000; i++) {
 		if (dsi_reg_rd(ctx, CMD_MODE_STATUS, GEN_CMD_WDATA_FIFO_EMPTY, 3))
 			return 0;
 		udelay(1);
@@ -252,7 +254,7 @@ static int dsi_wait_tx_cmd_fifo_empty(struct dsi_context *ctx)
 {
 	int i;
 
-	for (i = 0; i < 5000; i++) {
+	for (i = 0; i < 200000; i++) {
 		if (dsi_reg_rd(ctx, CMD_MODE_STATUS, GEN_CMD_CMD_FIFO_EMPTY, 5))
 			return 0;
 		udelay(1);
@@ -834,7 +836,21 @@ static void sprd_dsi_bridge_pre_enable(struct drm_bridge *bridge)
 
 	clk_prepare_enable(ctx->clk);
 
+	/* Keep the bootloader's DSI configuration if it is already enabled. */
+	if (readl(ctx->base + 0x000) & 0x1) {
+		pr_info("sprd-dsi: keeping bootloader DSI state\n");
+		dsi->kept_state = true;
+		return;
+	}
+
 	sprd_dsi_init(ctx);
+
+	/*
+	 * DSI core control value taken from the bootloader configuration.
+	 * The TX FIFO does not drain without it.
+	 */
+	writel(0x301, ctx->base + 0x000);
+
 	if (ctx->work_mode == DSI_MODE_VIDEO)
 		sprd_dsi_dpi_video(ctx);
 	else
@@ -855,7 +871,13 @@ static void sprd_dsi_bridge_enable(struct drm_bridge *bridge)
 	struct dsi_context *ctx = &dsi->ctx;
 
 	sprd_dsi_set_work_mode(ctx, ctx->work_mode);
-	sprd_dsi_state_reset(ctx);
+
+	/*
+	 * The soft reset clears the DSI block, so skip it when the
+	 * bootloader's configuration is being kept.
+	 */
+	if (!dsi->kept_state)
+		sprd_dsi_state_reset(ctx);
 
 	if (dsi->slave->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) {
 		dsi_reg_up(ctx, PHY_CLK_LANE_LP_CTRL, AUTO_CLKLANE_CTRL_EN,
@@ -950,6 +972,18 @@ static int sprd_dsi_context_init(struct sprd_dsi *dsi,
 	if (IS_ERR(ctx->base)) {
 		drm_err(dsi->drm, "failed to map dsi host registers\n");
 		return PTR_ERR(ctx->base);
+	}
+
+	/* Dump the bootloader's DSI registers once for comparison. */
+	if (dsi_dumped++ == 0) {
+		unsigned int i;
+
+		for (i = 0; i < 0x400; i += 4) {
+			u32 v = readl(ctx->base + i);
+
+			if (v)
+				dev_info(dev, "DSI[%03x] = %08x\n", i, v);
+		}
 	}
 
 	ctx->regmap = devm_regmap_init(dev, &regmap_tst_io, dsi, &byte_config);
@@ -1061,9 +1095,15 @@ static ssize_t sprd_dsi_host_transfer(struct mipi_dsi_host *host,
 				msb, lsb, msg->rx_buf, msg->rx_len);
 	}
 
-	if (msg->tx_buf && msg->tx_len)
-		return sprd_dsi_wr_pkt(&dsi->ctx, msg->channel, msg->type,
-					tx_buf, msg->tx_len);
+	if (msg->tx_buf && msg->tx_len) {
+		ssize_t ret = sprd_dsi_wr_pkt(&dsi->ctx, msg->channel, msg->type,
+					      tx_buf, msg->tx_len);
+
+		/* Wait for the packet to leave the FIFO before the next one. */
+		if (ret > 0)
+			usleep_range(2000, 2500);
+		return ret;
+	}
 
 	return 0;
 }

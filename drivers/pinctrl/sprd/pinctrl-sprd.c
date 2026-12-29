@@ -427,6 +427,45 @@ static int sprd_pmx_set_mux(struct pinctrl_dev *pctldev,
 	return 0;
 }
 
+/*
+ * i2c3 pin mux helper. The pin table has no groups or functions, so pins
+ * cannot be muxed through the pinctrl framework. The mux is bits [5:4] of
+ * the pin's COMMON_PIN register.
+ *
+ * Format: "<pinsel> <mux>". pinsel 0 selects pins 192/193 and pinsel 1
+ * selects pins 373/374.
+ */
+static ssize_t i2c3_mux_store(struct device *dev, struct device_attribute *a,
+			      const char *buf, size_t count)
+{
+	struct sprd_pinctrl *pctl = dev_get_drvdata(dev);
+	unsigned int pinsel, val, i;
+	unsigned long reg;
+	static const unsigned int common_pins[] = { 192, 193 };
+	static const unsigned int misc_pins[]   = { 373, 374 };
+
+	if (sscanf(buf, "%u %u", &pinsel, &val) != 2 || val > 3 || pinsel > 1)
+		return -EINVAL;
+
+	for (i = 0; i < 2; i++) {
+		unsigned int num = pinsel ? misc_pins[i] : common_pins[i];
+		struct sprd_pin *pin = sprd_pinctrl_get_pin_by_id(pctl, num);
+
+		if (!pin) {
+			dev_err(dev, "pin %u not found\n", num);
+			continue;
+		}
+		reg = readl((void __iomem *)pin->reg);
+		reg &= ~PIN_FUNC_MASK;
+		reg |= val << 4;
+		writel(reg, (void __iomem *)pin->reg);
+		dev_info(dev, "i2c3_mux: sel %u pin %u (type %d) -> %#lx mux %u\n",
+			 pinsel, num, pin->type, reg, val);
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(i2c3_mux);
+
 static const struct pinmux_ops sprd_pmx_ops = {
 	.get_functions_count = sprd_pmx_get_function_count,
 	.get_function_name = sprd_pmx_get_function_name,
@@ -1064,6 +1103,8 @@ int sprd_pinctrl_core_probe(struct platform_device *pdev,
 	sprd_pctl->common_pin_offset = common_pin_offset;
 	sprd_pctl->misc_pin_offset = misc_pin_offset;
 	platform_set_drvdata(pdev, sprd_pctl);
+
+	device_create_file(&pdev->dev, &dev_attr_i2c3_mux);
 
 	ret = sprd_pinctrl_add_pins(sprd_pctl, sprd_soc_pin_info, pins_cnt);
 	if (ret) {

@@ -83,6 +83,7 @@ struct sprd_i2c {
 	void __iomem *base;
 	struct i2c_msg *msg;
 	struct clk *clk;
+	struct clk *i2c_clk;	/* functional clock */
 	u32 src_clk;
 	u32 bus_freq;
 	struct completion complete;
@@ -445,6 +446,34 @@ static irqreturn_t sprd_i2c_isr(int irq, void *dev_id)
 	return IRQ_WAKE_THREAD;
 }
 
+/*
+ * The controller needs both the enable gate and the functional i2c clock.
+ */
+static int sprd_i2c_clks_on(struct sprd_i2c *i2c_dev)
+{
+	int ret;
+
+	ret = clk_prepare_enable(i2c_dev->clk);
+	if (ret)
+		return ret;
+
+	if (i2c_dev->i2c_clk) {
+		ret = clk_prepare_enable(i2c_dev->i2c_clk);
+		if (ret) {
+			clk_disable_unprepare(i2c_dev->clk);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static void sprd_i2c_clks_off(struct sprd_i2c *i2c_dev)
+{
+	if (i2c_dev->i2c_clk)
+		clk_disable_unprepare(i2c_dev->i2c_clk);
+	clk_disable_unprepare(i2c_dev->clk);
+}
+
 static int sprd_i2c_clk_init(struct sprd_i2c *i2c_dev)
 {
 	struct clk *clk_i2c, *clk_parent;
@@ -471,6 +500,7 @@ static int sprd_i2c_clk_init(struct sprd_i2c *i2c_dev)
 	dev_dbg(i2c_dev->dev, "i2c%d set source clock is %d\n",
 		i2c_dev->adap.nr, i2c_dev->src_clk);
 
+	i2c_dev->i2c_clk = clk_i2c;
 	i2c_dev->clk = devm_clk_get(i2c_dev->dev, "enable");
 	if (IS_ERR(i2c_dev->clk)) {
 		dev_err(i2c_dev->dev, "i2c%d can't get the enable clock\n",
@@ -531,7 +561,7 @@ static int sprd_i2c_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, i2c_dev);
 
-	ret = clk_prepare_enable(i2c_dev->clk);
+	ret = sprd_i2c_clks_on(i2c_dev);
 	if (ret)
 		return ret;
 
@@ -567,7 +597,7 @@ static int sprd_i2c_probe(struct platform_device *pdev)
 err_rpm_put:
 	pm_runtime_put_noidle(i2c_dev->dev);
 	pm_runtime_disable(i2c_dev->dev);
-	clk_disable_unprepare(i2c_dev->clk);
+	sprd_i2c_clks_off(i2c_dev);
 	return ret;
 }
 
@@ -583,7 +613,7 @@ static void sprd_i2c_remove(struct platform_device *pdev)
 	i2c_del_adapter(&i2c_dev->adap);
 
 	if (ret >= 0)
-		clk_disable_unprepare(i2c_dev->clk);
+		sprd_i2c_clks_off(i2c_dev);
 
 	pm_runtime_put_noidle(i2c_dev->dev);
 	pm_runtime_disable(i2c_dev->dev);
@@ -609,7 +639,7 @@ static int __maybe_unused sprd_i2c_runtime_suspend(struct device *dev)
 {
 	struct sprd_i2c *i2c_dev = dev_get_drvdata(dev);
 
-	clk_disable_unprepare(i2c_dev->clk);
+	sprd_i2c_clks_off(i2c_dev);
 
 	return 0;
 }
@@ -619,7 +649,7 @@ static int __maybe_unused sprd_i2c_runtime_resume(struct device *dev)
 	struct sprd_i2c *i2c_dev = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_prepare_enable(i2c_dev->clk);
+	ret = sprd_i2c_clks_on(i2c_dev);
 	if (ret)
 		return ret;
 

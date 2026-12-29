@@ -2110,3 +2110,4 @@ __acquires(musb->lock)
 	/* start with default limits on VBUS power draw */
 	(void) musb_gadget_vbus_draw(&musb->g, 8);
 }
+EXPORT_SYMBOL_GPL(musb_g_reset);

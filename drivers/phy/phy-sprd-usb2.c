@@ -87,6 +87,15 @@ static int sprd_hsphy_power_on(struct phy *phy)
 	regmap_clear_bits(hsphy->ana_regs, hsphy->data->pd_reg,
 			  BIT_ANLG_USB20_PS_PD_L | BIT_ANLG_USB20_PS_PD_S);
 
+	/*
+	 * VBUS is not detected through the connector driver on this board, so
+	 * report it as valid to the controller.
+	 */
+	regmap_set_bits(hsphy->aon_apb, hsphy->data->otg_test_reg,
+			BIT_AON_OTG_VBUS_VALID_PHYREG);
+	regmap_set_bits(hsphy->ana_regs, hsphy->data->utmi_ctl1_reg,
+			BIT_ANLG_USB20_VBUSVLDEXT);
+
 	return 0;
 }
 

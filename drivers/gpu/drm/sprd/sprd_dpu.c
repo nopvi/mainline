@@ -8,21 +8,27 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/timer.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_modes.h>
 
 #include "sprd_drm.h"
 #include "sprd_dpu.h"
 #include "sprd_dsi.h"
 #include "sprd_gem.h"
+
+static int dpu_dumped;
 
 /* Global control registers */
 #define REG_DPU_VERSION	0x00
@@ -119,6 +125,8 @@ struct sprd_plane {
 
 static int dpu_wait_stop_done(struct sprd_dpu *dpu)
 {
+	if (!dpu->started)
+		return 0;
 	struct dpu_context *ctx = &dpu->ctx;
 	int rc;
 
@@ -380,10 +388,9 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
 
 	/* update trigger and wait */
 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
-		if (!ctx->stopped) {
-			dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_REG_UPDATE);
-			dpu_wait_update_done(dpu);
-		}
+		/* DPI mode has no shadow registers; always latch the frame. */
+		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_REG_UPDATE);
+		dpu_wait_update_done(dpu);
 
 		dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
 	} else if (ctx->if_type == SPRD_DPU_IF_EDPI) {
@@ -441,13 +448,8 @@ static void sprd_dpu_init(struct sprd_dpu *dpu)
 
 	writel(int_mask, ctx->base + REG_DPU_INT_EN);
 
-	/*
-	 * The DPU is usually enabled by the bootloader to show
-	 * a splash screen. Stop it here when the kernel initializes
-	 * the display.
-	 */
-	if (!ctx->stopped)
-		sprd_dpu_stop(dpu);
+	/* Keep the pipeline running if the bootloader already started it. */
+	ctx->stopped = false;
 }
 
 static void sprd_dpu_fini(struct sprd_dpu *dpu)
@@ -486,6 +488,7 @@ void sprd_dpu_run(struct sprd_dpu *dpu)
 {
 	struct dpu_context *ctx = &dpu->ctx;
 
+	dpu->started = true;
 	dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
 
 	ctx->stopped = false;
@@ -494,6 +497,9 @@ void sprd_dpu_run(struct sprd_dpu *dpu)
 void sprd_dpu_stop(struct sprd_dpu *dpu)
 {
 	struct dpu_context *ctx = &dpu->ctx;
+
+	if (!dpu->started)
+		return;
 
 	if (ctx->if_type == SPRD_DPU_IF_DPI)
 		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_STOP);
@@ -639,9 +645,31 @@ static void sprd_crtc_atomic_enable(struct drm_crtc *crtc,
 				    struct drm_atomic_state *state)
 {
 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+	struct drm_display_mode *mode = &crtc->state->mode;
+
+	dpu->enabled = true;
+	mod_timer(&dpu->vblank_timer, jiffies + dpu->vblank_jiffies);
+
+	/*
+	 * The initial modeset has no encoder mask yet, so derive the
+	 * interface state from the mode that is being enabled.
+	 */
+	if (mode->hdisplay && mode->vdisplay) {
+		drm_display_mode_to_videomode(mode, &dpu->ctx.vm);
+		if (dpu->ctx.if_type != SPRD_DPU_IF_EDPI)
+			dpu->ctx.if_type = SPRD_DPU_IF_DPI;
+		sprd_dpi_init(dpu);
+	}
+
+	/* DPI clock runs at the pixel clock, DPU core clock at twice that. */
+	if (!IS_ERR_OR_NULL(dpu->dpi_clk) && mode->clock)
+		clk_set_rate(dpu->dpi_clk, mode->clock * 1000);
+	if (!IS_ERR_OR_NULL(dpu->dispc_clk) && mode->clock)
+		clk_set_rate(dpu->dispc_clk, mode->clock * 2000);
 
 	sprd_dpu_init(dpu);
 
+	/* Vblank must be enabled before the first commit waits for it. */
 	drm_crtc_vblank_on(&dpu->base);
 }
 
@@ -651,6 +679,8 @@ static void sprd_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
 	struct drm_device *drm = dpu->base.dev;
 
+	dpu->enabled = false;
+	timer_delete_sync(&dpu->vblank_timer);
 	drm_crtc_vblank_off(&dpu->base);
 
 	sprd_dpu_fini(dpu);
@@ -680,11 +710,38 @@ static void sprd_crtc_atomic_flush(struct drm_crtc *crtc,
 	spin_unlock_irq(&drm->event_lock);
 }
 
+/*
+ * Generate vblanks from a timer. On this panel the DPU runs in EDPI mode and
+ * has no usable vsync interrupt, but DRM still needs vblank events to complete
+ * atomic commits. Frames are latched through BIT_DPU_RUN as usual.
+ */
+static void sprd_dpu_vblank_tick(struct timer_list *t)
+{
+	struct sprd_dpu *dpu = container_of(t, struct sprd_dpu, vblank_timer);
+	struct dpu_context *ctx = &dpu->ctx;
+
+	/* Push a new frame in EDPI mode. */
+	if (dpu->enabled && dpu->started && ctx->if_type == SPRD_DPU_IF_EDPI)
+		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
+
+	drm_crtc_handle_vblank(&dpu->base);
+	mod_timer(t, jiffies + dpu->vblank_jiffies);
+}
+
 static int sprd_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+	struct drm_display_mode *mode = &crtc->state->mode;
+	int vrefresh = mode->vdisplay ? drm_mode_vrefresh(mode) : 0;
 
 	dpu_reg_set(&dpu->ctx, REG_DPU_INT_EN, BIT_DPU_INT_VSYNC);
+
+	if (vrefresh <= 0)
+		vrefresh = 30;
+	vrefresh = vrefresh > 30 ? 30 : vrefresh;
+	dpu->vblank_jiffies = max_t(unsigned long, 1, DIV_ROUND_UP(HZ, vrefresh));
+	if (dpu->enabled)
+		mod_timer(&dpu->vblank_timer, jiffies + dpu->vblank_jiffies);
 
 	return 0;
 }
@@ -693,6 +750,7 @@ static void sprd_crtc_disable_vblank(struct drm_crtc *crtc)
 {
 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
 
+	/* The timer stays active until the CRTC is disabled. */
 	dpu_reg_clr(&dpu->ctx, REG_DPU_INT_EN, BIT_DPU_INT_VSYNC);
 }
 
@@ -769,7 +827,8 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
 		wake_up_interruptible_all(&ctx->wait_queue);
 	}
 
-	if (reg_val & BIT_DPU_INT_VSYNC)
+	/* Handle TE as well as VSYNC; the panel runs in EDPI mode. */
+	if (reg_val & (BIT_DPU_INT_VSYNC | BIT_DPU_INT_TE))
 		drm_crtc_handle_vblank(&dpu->base);
 
 	writel(reg_val, ctx->base + REG_DPU_INT_CLR);
@@ -783,6 +842,7 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct dpu_context *ctx = &dpu->ctx;
+	struct regmap *rm;
 	int ret;
 
 	ctx->base = devm_platform_ioremap_resource(pdev, 0);
@@ -791,11 +851,66 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
 		return PTR_ERR(ctx->base);
 	}
 
+	/* Dump the bootloader's DPU registers once for comparison. */
+	if (dpu_dumped++ == 0) {
+		unsigned int i;
+
+		for (i = 0; i < 0x400; i += 4) {
+			u32 v = readl(ctx->base + i);
+
+			if (v)
+				dev_info(dev, "DPU[%03x] = %08x\n", i, v);
+		}
+	}
+
 	ctx->irq = platform_get_irq(pdev, 0);
 	if (ctx->irq < 0)
 		return ctx->irq;
 
 	ctx->clk = devm_clk_get_optional_enabled(dev, "core");
+
+	/* DPU functional clock (dispc0-clk). */
+	dpu->dispc_clk = devm_clk_get_optional_enabled(dev, "dispc");
+	if (IS_ERR(dpu->dispc_clk))
+		return dev_err_probe(dev, PTR_ERR(dpu->dispc_clk),
+				     "failed to get/enable dispc clock\n");
+
+	if (!IS_ERR_OR_NULL(dpu->dispc_clk))
+		clk_set_rate(dpu->dispc_clk, 384000000);
+	/* Pixel clock (dispc0-dpi-clk). */
+	dpu->dpi_clk = devm_clk_get_optional_enabled(dev, "dpi");
+	if (IS_ERR(dpu->dpi_clk))
+		return dev_err_probe(dev, PTR_ERR(dpu->dpi_clk),
+				     "failed to get/enable dpi clock\n");
+
+	/* DSI isolation switch and byte clock gate. */
+	dpu->dsi_iso_clk = devm_clk_get_optional_enabled(dev, "dsi-iso-en");
+	if (IS_ERR(dpu->dsi_iso_clk))
+		return dev_err_probe(dev, PTR_ERR(dpu->dsi_iso_clk),
+				     "failed to get/enable dsi-iso-en\n");
+	dpu->dsi_div6_clk = devm_clk_get_optional_enabled(dev, "dsi-div6");
+	if (IS_ERR(dpu->dsi_div6_clk))
+		return dev_err_probe(dev, PTR_ERR(dpu->dsi_div6_clk),
+				     "failed to get/enable dsi-div6\n");
+
+	timer_setup(&dpu->vblank_timer, sprd_dpu_vblank_tick, 0);
+	dpu->vblank_jiffies = max_t(unsigned long, 1, DIV_ROUND_UP(HZ, 30));
+
+	rm = syscon_regmap_lookup_by_phandle(dev->of_node,
+					     "sprd,disp-reset-syscon");
+	if (!IS_ERR(rm)) {
+		/*
+		 * Keep the display out of reset; the bootloader already
+		 * configured DSI and DPU.
+		 */
+		regmap_write(rm, 0x04, 0x0000);
+		usleep_range(1000, 2000);
+		regmap_write(rm, 0x04, 0x0000);
+		usleep_range(1000, 2000);
+		dev_info(dev, "display reset cleared\n");
+	} else {
+		dev_warn(dev, "no sprd,disp-reset-syscon; skipping reset\n");
+	}
 	if (IS_ERR(ctx->clk)) {
 		dev_err(dev, "failed to get DPU core clock\n");
 		return PTR_ERR(ctx->clk);

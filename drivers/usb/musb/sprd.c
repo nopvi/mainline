@@ -27,7 +27,7 @@ struct sprd_glue {
 static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
 {
 	struct musb *musb = glue->musb;
-	u8 devctl;
+	u8 devctl, power;
 
 	if (role == glue->role)
 		return 0;
@@ -59,6 +59,34 @@ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
 		MUSB_DEV_MODE(musb);
 		phy_power_on(glue->phy);
 		phy_set_mode(glue->phy, PHY_MODE_USB_DEVICE);
+		/*
+		 * Device mode needs is_active set as well, otherwise the OTG
+		 * state machine stays in B_IDLE.
+		 */
+		musb->is_active = 1;
+
+		/* Enable the D+ pull-up (soft connect). */
+		power = musb_readb(musb->mregs, MUSB_POWER);
+		musb_writeb(musb->mregs, MUSB_POWER,
+			    power | MUSB_POWER_SOFTCONN);
+
+		/*
+		 * VBUS is already present here, so no connect interrupt arrives.
+		 * Enter B_PERIPHERAL directly and arm the endpoints.
+		 *
+		 * Do not tear down the HCD from this path: it runs during probe.
+		 */
+		musb_set_state(musb, OTG_STATE_B_PERIPHERAL);
+		musb->ep0_stage = MUSB_EP0_START;
+		musb->intrtxe = musb->epmask;
+		musb_writew(musb->mregs, MUSB_INTRTXE, musb->intrtxe);
+		musb->intrrxe = musb->epmask & 0xfffe;
+		musb_writew(musb->mregs, MUSB_INTRRXE, musb->intrrxe);
+		musb_writeb(musb->mregs, MUSB_INTRUSBE, 0xf7);
+
+		/* Run the gadget reset path normally triggered by USB reset. */
+		musb_g_reset(musb);
+		schedule_delayed_work(&musb->irq_work, 0);
 		break;
 	case USB_ROLE_NONE:
 	default:

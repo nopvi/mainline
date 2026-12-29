@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * itel S681LN (Unisoc Tiger T616 / UMS9230)
+ *
+ * Based on ums9230-reeder-s19mps.dts, with panel, touch and serial
+ * details taken from the vendor device tree.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include "ums9230.dtsi"
+#include "sc2730.dtsi"
+
+/ {
+	model = "itel S681LN";
+	/* LK validates the format of this property before booting. */
+	sprd,sc-id = "ums9230 1000 1000";
+	compatible = "itel,s681ln", "sprd,ums9230";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+		i2c3 = &i2c3;
+		i2c4 = &i2c4;
+		i2c5 = &i2c5;
+		i2c6 = &i2c6;
+	};
+
+	/* LK fixes up the real memory size at boot. */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x2 0x0>;
+	};
+
+	chosen {
+		stdout-path = "serial1:115200n8";
+	};
+
+	/*
+	 * Simple framebuffer left by the bootloader. Disabled so that fbcon
+	 * binds to sprd-drm instead of the bootloader's splash buffer.
+	 */
+	framebuffer@9e000000 {
+		status = "disabled";
+		compatible = "simple-framebuffer";
+		reg = <0x0 0x9e000000 0x0 0x1400000>;
+		width = <1080>;
+		height = <2400>;
+		stride = <(1080 * 4)>;
+		format = "a8r8g8b8";
+	};
+
+	/*
+	 * Panel rails are controlled via PMIC EIC GPIOs on the stock kernel.
+	 * They are left always-on here since the bootloader enables them.
+	 */
+	vci_3v: regulator-vci-3v {
+		compatible = "regulator-fixed";
+		regulator-name = "vci_3v";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-boot-on;
+	};
+
+	vlcm_1v35: regulator-vlcm-1v35 {
+		compatible = "regulator-fixed";
+		regulator-name = "vlcm_1v35";
+		regulator-min-microvolt = <1350000>;
+		regulator-max-microvolt = <1350000>;
+		regulator-boot-on;
+	};
+
+	panel_bias: regulator-panel-bias {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_bias_sgm3849";
+		regulator-boot-on;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer_region: framebuffer-region@9e000000 {
+			reg = <0x0 0x9e000000 0x0 0x1400000>;
+			no-map;
+		};
+
+		/* EL3 monitor and Trusty memory; must not be mapped. */
+		sml_region: sml-mem@b0000000 {
+			reg = <0x0 0xb0000000 0x0 0x40000>;
+			no-map;
+		};
+
+		tos_region: tos-mem@b0040000 {
+			reg = <0x0 0xb0040000 0x0 0x20000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&ufs {
+	status = "okay";
+};
+
+&dsi {
+	status = "okay";
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	panel@0 {
+		compatible = "novatek,nt37705";
+		reg = <0>;
+		power-supply = <&vci_3v>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi_out>;
+			};
+		};
+	};
+};
+
+&dsi_out {
+	remote-endpoint = <&panel_in>;
+};
+
+&i2c3 {
+	status = "okay";
+	resets = <&apapb_gate RESET_AP_APB_I2C3_SOFT_RST>;
+	reset-names = "i2c_rst";
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	touchscreen@38 {
+		compatible = "focaltech,ft3681";
+		reg = <0x38>;
+
+		interrupt-parent = <&eic_async>;
+		interrupts = <16 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&ap_gpio 0x91 GPIO_ACTIVE_HIGH>;
+		focaltech,skip-reset;
+
+		vdd-supply = <&vddldo1>;
+		avdd-gpios = <&ap_gpio 0x70 GPIO_ACTIVE_HIGH>;
+
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2400>;
+	};
+};
+
+&dpu {
+	status = "okay";
+
+	clocks = <&apahb_gate CLK_DISPC_EB>,
+		 <&ap_clk CLK_DISPC0>,
+		 <&ap_clk CLK_DISPC0_DPI>,
+		 <&pll0 CLK_DSI_ISO_SW_EN>,
+		 <&pll0 CLK_DSI_DIV6CLK_GATE>;
+	clock-names = "core", "dispc", "dpi", "dsi-iso-en", "dsi-div6";
+
+	sprd,disp-reset-syscon = <&ap_ahb_regs>;
+};
+
+&disp {
+	status = "okay";
+};
+
+&usb {
+	status = "okay";
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
+	usb-role-switch;
+
+	port {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		usb_role_ep: endpoint@0 {
+			reg = <0>;
+			remote-endpoint = <&usb_con_ep>;
+		};
+	};
+};
+
+&{/} {
+	usb_con: usb-connector {
+		compatible = "gpio-usb-b-connector", "usb-b-connector";
+		vbus-gpio = <&pmic_eic 0 GPIO_ACTIVE_HIGH>;
+
+		port {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			usb_con_ep: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&usb_role_ep>;
+			};
+		};
+	};
+};
+
+&hsphy {
+	status = "okay";
+};
+
+&aon_apb_regs {
+	usbpinmux: usbpinmux {
+		compatible = "sprd,ums9230-usbpinmux";
+		usb-mux-syscon = <&aon_apb_regs 0x374 0x0f>;
+		sprd,mux-value = <0x0f>;
+		vdd-supply = <&vddusb33>;
+		sprd,vdd-voltage = <3300000>;
+	};
+};
+
+&vddldo1 {
+	regulator-name = "vddldo1";
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+	regulator-always-on;
+	regulator-boot-on;
+};

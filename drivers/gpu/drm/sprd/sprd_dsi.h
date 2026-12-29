@@ -123,6 +123,7 @@ struct sprd_dsi {
 	struct drm_device *drm;
 	struct mipi_dsi_host host;
 	struct mipi_dsi_device *slave;
+	bool kept_state;
 	struct drm_encoder encoder;
 	struct drm_bridge bridge;
 	struct drm_bridge *panel_bridge;
